@@ -38,8 +38,8 @@
         <label for="note" style="margin-top:18px">ชื่ออาหาร / รายละเอียด</label>
         <textarea id="note" maxlength="600" placeholder="เช่น ข้าวกะเพราหมู ไม่มีไข่ดาว"></textarea>
         <label style="margin-top:18px">หรือถ่ายรูปอาหาร</label>
-        <label class="camera" for="imageInput"><span>📷</span><b>ถ่ายรูปหรือเลือกจากอัลบั้ม</b><small>JPEG / PNG / WebP</small></label>
-        <input class="hidden" id="imageInput" type="file" accept="image/jpeg,image/png,image/webp" capture="environment">
+        <label class="camera" for="imageInput"><span>📷</span><b>ถ่ายรูปหรือเลือกจากอัลบั้ม</b><small>JPEG / PNG / WebP / HEIC / HEIF</small></label>
+        <input class="hidden" id="imageInput" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif" capture="environment">
         <img class="hidden preview" id="previewImage" alt="ภาพอาหารที่เลือก">
         <button class="primary" id="save" type="button">บันทึกมื้อนี้</button>
         <button class="secondary" id="close" type="button">กลับไปที่แชต</button>
@@ -47,11 +47,12 @@
       <div id="status" aria-live="polite"></div>
     </main>
     <script src="/config.js"></script>
+    <script src="/image-preparation.js"></script>
     <script>
       const LIFF_ID = "2009365288-Aua3Fli1";
       const API = `${window.MD_FUNCTIONS_BASE}/`;
       const params = new URLSearchParams(location.search);
-      const state = { idToken:"", lineUserId:"", file:null, dataUrl:null, mimeType:"" };
+      const state = { idToken:"", lineUserId:"", image:null };
       const $ = (id) => document.getElementById(id);
 
       $("imageInput").addEventListener("change", chooseImage);
@@ -109,23 +110,30 @@
         $("dayHint").textContent = `เลือกได้ตั้งแต่ ${min} ถึง ${today}`;
       }
 
-      function chooseImage(event) {
+      let imageSelection = 0;
+      async function chooseImage(event) {
         const file = event.target.files && event.target.files[0];
         if (!file) return;
-        if (!["image/jpeg","image/png","image/webp"].includes(file.type)) {
-          setStatus("รองรับเฉพาะ JPEG / PNG / WebP", true);
-          return;
-        }
-        state.file = file;
-        state.mimeType = file.type;
-        const reader = new FileReader();
-        reader.onload = () => {
-          state.dataUrl = String(reader.result || "");
-          $("previewImage").src = state.dataUrl;
+        const selection = ++imageSelection;
+        state.image = null;
+        $("previewImage").classList.add("hidden");
+        $("previewImage").removeAttribute("src");
+        $("save").disabled = true;
+        setStatus("กำลังเตรียมรูปภาพ…");
+        try {
+          const image = await MDImage.prepare(file);
+          if (selection !== imageSelection) return;
+          state.image = image;
+          $("previewImage").src = image.dataUrl;
           $("previewImage").classList.remove("hidden");
           setStatus("");
-        };
-        reader.readAsDataURL(file);
+        } catch (error) {
+          if (selection !== imageSelection) return;
+          event.target.value = "";
+          setStatus(error.message || "ไม่สามารถอ่านรูปภาพได้", true);
+        } finally {
+          if (selection === imageSelection) $("save").disabled = false;
+        }
       }
 
       async function save() {
@@ -133,7 +141,7 @@
         const dayKey = $("dayInput").value;
         const note = $("note").value.trim();
         if (!dayKey) { setStatus("กรุณาเลือกวันที่", true); return; }
-        if (!note && !state.dataUrl) { setStatus("พิมพ์ชื่ออาหารหรือเลือกรูปอย่างน้อยอย่างใดอย่างหนึ่ง", true); return; }
+        if (!note && !state.image) { setStatus("พิมพ์ชื่ออาหารหรือเลือกรูปอย่างน้อยอย่างใดอย่างหนึ่ง", true); return; }
         try {
           button.disabled = true;
           setStatus("กำลังวิเคราะห์และบันทึก…");
@@ -195,22 +203,6 @@
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.message || result.error || "ทำรายการไม่สำเร็จ");
         return result;
-      }
-
-      // Same limits as leftover.html: phone photos are 5–12MB, far past what the
-      // analyzer should receive inline.
-      function compressImage(file) {
-        return new Promise((resolve, reject) => {
-          const image = new Image(); image.onload = () => {
-            const max = 1600, scale = Math.min(1, max / Math.max(image.width, image.height));
-            const canvas = document.createElement("canvas"); canvas.width = Math.round(image.width * scale); canvas.height = Math.round(image.height * scale);
-            canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
-            let quality = .82, dataUrl = canvas.toDataURL("image/jpeg", quality);
-            while (dataUrl.length > 2_650_000 && quality > .45) { quality -= .1; dataUrl = canvas.toDataURL("image/jpeg", quality); }
-            if (dataUrl.length > 2_750_000) return reject(new Error("รูปมีขนาดใหญ่เกินไป กรุณาถ่ายใหม่ให้ใกล้ขึ้น"));
-            resolve({ mimeType:"image/jpeg", base64:dataUrl.split(",")[1] });
-          }; image.onerror = () => reject(new Error("ไม่สามารถอ่านรูปภาพได้")); image.src = URL.createObjectURL(file);
-        });
       }
 
       function formatThaiDay(iso) {
