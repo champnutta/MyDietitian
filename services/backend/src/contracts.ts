@@ -296,9 +296,12 @@ export interface LineWebhookEvent {
     type: string;
     replyToken?: string;
     timestamp?: number;
+    webhookEventId?: string;
     source?: {
       type?: string;
       userId?: string;
+      groupId?: string;
+      roomId?: string;
     };
     message?: {
       id?: string;

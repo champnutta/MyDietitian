@@ -1,7 +1,9 @@
 import { onRequest } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
 import { FieldValue, Timestamp, type DocumentSnapshot, type Transaction } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
+import { getFunctions } from "firebase-admin/functions";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   callGeminiBiaAnalysis,
@@ -87,6 +89,7 @@ import {
   type SubscriptionPlan
 } from "./subscription-utils.js";
 import { parseConfirmUpdateTargetCommand } from "./target-confirmation.js";
+import { lineWebhookContext, logLineStage } from "./line-webhook-context.js";
 const DEFAULT_APP_RUNTIME_CONFIG: AppRuntimeConfig = {
   legacyGasDashboardUrl: "https://script.google.com/macros/s/AKfycbwDDjb0vMO6kA_8GDxC51PuDzBplDh1d1dx5NPOCbY_Ho5bQvK-W0QfiNL28WUA5fpMCA/exec",
   liffSettingsUrl: "https://liff.line.me/2009365288-Aua3Fli1?page=form&v=20260620b",
@@ -2599,8 +2602,11 @@ export const analyzeExercise = onRequest({ secrets: AI_PROVIDER_SECRETS }, async
   }
 });
 
+type LineWebhookTask = { payload: LineWebhookEvent; receivedAtMs: number; taskId: string };
+const LINE_WEBHOOK_QUEUE = "locations/asia-southeast1/functions/processLineWebhook";
+
 export const lineWebhook = onRequest(
-  { secrets: [LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN, ADMIN_LINE_USER_ID, ...AI_PROVIDER_SECRETS], timeoutSeconds: 120 },
+  { secrets: [LINE_CHANNEL_SECRET], timeoutSeconds: 15 },
   async (request, response) => {
   if (request.method !== "POST") {
     response.status(405).json({ ok: false, error: "method-not-allowed" });
@@ -2613,45 +2619,83 @@ export const lineWebhook = onRequest(
   }
 
   const payload = request.body as LineWebhookEvent;
+  if (!Array.isArray(payload?.events)) {
+    response.status(400).json({ ok: false, error: "invalid-events" });
+    return;
+  }
   if (isLineWebhookContractDryRun(request)) {
     const contract = buildLineWebhookContractDryRun(payload);
     response.status(contract.ok ? 200 : 400).json(contract);
     return;
   }
 
-  const now = Timestamp.now();
-  const results = [];
+  if (!payload.events.length) {
+    response.json({ ok: true, received: 0 });
+    return;
+  }
 
-  await db.collection("adminAuditLogs").add({
-    type: "line-webhook-staging-received",
-    eventCount: payload?.events?.length ?? 0,
-    payload,
-    status: "staging-processing",
-    createdAt: now
-  });
+  const receivedAtMs = Date.now();
+  const eventKeys = payload.events.map(lineEventKey);
+  const taskId = createHash("sha256").update(JSON.stringify(eventKeys)).digest("hex");
+  try {
+    await getFunctions().taskQueue<LineWebhookTask>(LINE_WEBHOOK_QUEUE).enqueue(
+      { payload, receivedAtMs, taskId }, { id: taskId, dispatchDeadlineSeconds: 180 }
+    );
+  } catch (error) {
+    if ((error as { code?: string }).code !== "functions/task-already-exists") {
+      console.error("line-webhook-enqueue-failed", { taskId, code: (error as { code?: string }).code });
+      response.status(503).json({ ok: false, error: "queue-unavailable" });
+      return;
+    }
+  }
+  console.info(JSON.stringify({ event: "line-webhook-enqueued", taskId, eventKeys, durationMs: Date.now() - receivedAtMs }));
+  response.json({ ok: true, received: payload.events.length, status: "queued" });
+});
 
-  for (const event of payload?.events ?? []) {
-    try {
-      results.push(await handleLineEvent(event));
-    } catch (error) {
-      await notifyAdminError("lineWebhook event processing failed", error);
-      results.push({
-        ok: false,
-        type: event.type,
-        status: "event-processing-failed",
-        error: error instanceof Error ? error.message : String(error)
+export const processLineWebhook = onTaskDispatched<LineWebhookTask>(
+  {
+    secrets: [LINE_CHANNEL_ACCESS_TOKEN, ADMIN_LINE_USER_ID, ...AI_PROVIDER_SECRETS],
+    timeoutSeconds: 180,
+    retryConfig: { maxAttempts: 4, minBackoffSeconds: 5, maxBackoffSeconds: 30 },
+    rateLimits: { maxConcurrentDispatches: 12 }
+  },
+  async ({ data: { payload, receivedAtMs, taskId } }) => {
+    await db.collection("adminAuditLogs").doc(`line-webhook-${taskId}`).set({
+      type: "line-webhook-staging-received",
+      eventCount: payload.events.length,
+      payload,
+      status: "staging-processing",
+      createdAt: Timestamp.fromMillis(receivedAtMs)
+    });
+
+    for (const event of payload.events) {
+      const startedAt = Date.now();
+      const eventKey = lineEventKey(event);
+      // Claim before any user-visible side effects. If claiming fails, let Cloud Tasks retry.
+      const messageKey = event.message?.id ?? `event-${eventKey}`;
+      if (!(await markLineMessageIfNew(messageKey))) continue;
+      const replyTo = event.source?.type === "group" ? event.source.groupId
+        : event.source?.type === "room" ? event.source.roomId : event.source?.userId;
+      await lineWebhookContext.run({ eventKey, receivedAtMs, replyToken: event.replyToken ?? "", replyTo }, async () => {
+        logLineStage("queue", receivedAtMs, { messageType: event.message?.type ?? event.type });
+        try {
+          const result = await handleLineEvent(event);
+          logLineStage("processed", startedAt, { status: result.status ?? (result.ok ? "completed" : "failed") });
+        } catch (error) {
+          logLineStage("processed", startedAt, { status: "event-processing-failed" });
+          await notifyAdminError("LINE webhook worker event processing failed", error).catch(() => {
+            console.error("line-webhook-error-audit-failed", { eventKey });
+          });
+        }
       });
     }
   }
+);
 
-  response.json({
-    ok: true,
-    received: payload?.events?.length ?? 0,
-    results,
-    status: "staging-line-text-image-enabled",
-    warning: "This endpoint is still staging and is not a full production GAS replacement."
-  });
-});
+function lineEventKey(event: LineEvent): string {
+  const id = event.webhookEventId ?? event.message?.id ?? event.replyToken ?? JSON.stringify(event);
+  return createHash("sha256").update(id).digest("hex");
+}
 
 function isLineWebhookContractDryRun(request: Parameters<Parameters<typeof onRequest>[0]>[0]): boolean {
   return /^(1|true|yes)$/i.test(String(request.get("x-mydietitian-line-dry-run") ?? ""));
@@ -3199,10 +3243,6 @@ async function handleLineEvent(event: LineEvent) {
     return { ok: false, type: event.type, reason: "missing-user-or-reply-token" };
   }
 
-  if (event.message?.id && !(await markLineMessageIfNew(event.message.id))) {
-    return { ok: true, type: event.type, status: "duplicate-skipped" };
-  }
-
   if (event.type === "follow") {
     const result = await handleFollowEvent(replyToken, lineUserId);
     return { ok: true, type: event.type, ...result };
@@ -3369,8 +3409,9 @@ async function markLineMessageIfNew(messageId: string): Promise<boolean> {
       createdAt: Timestamp.now()
     });
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as { code?: number }).code === 6) return false;
+    throw error;
   }
 }
 
@@ -3446,6 +3487,7 @@ async function handleLineImageMessage(
 
   await showLoadingAnimation(lineUserId, 20);
 
+  let mealSaved = false;
   try {
     const content = await downloadLineContent(messageId);
 
@@ -3565,6 +3607,7 @@ async function handleLineImageMessage(
       mimeType: content.mimeType,
       loggedAtDayKey: backdateDayKey ?? undefined
     });
+    mealSaved = true;
     if (backdateDayKey) await markBackdateIntentUsed(canonicalUserId);
 
     await replyWithMealCard(replyToken, canonicalUserId, lineUserId, { ...saved.mealLog, id: saved.mealLogId });
@@ -3582,6 +3625,8 @@ async function handleLineImageMessage(
       loggedAtDayKey: backdateDayKey
     };
   } catch (error) {
+    // A failed LINE send after saving is a delivery failure, not a failed meal analysis.
+    if (mealSaved) throw error;
     if (error instanceof MealImageUnclearError) {
       await replyToLine(replyToken, UNREADABLE_FOOD_IMAGE_REPLY);
       return {

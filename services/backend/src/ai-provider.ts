@@ -10,6 +10,7 @@ import type {
   MealAnalysisResult
 } from "./contracts.js";
 import { db } from "./runtime.js";
+import { logLineStage } from "./line-webhook-context.js";
 
 const DEFAULT_AGENT_BASE = {
   provider: "gemini",
@@ -347,6 +348,8 @@ async function callGeminiWithFallback(input: {
   const errors: string[] = [];
   let jsonParseFailureCount = 0;
   for (const candidate of expandGeminiCandidates(input.agent)) {
+    const startedAt = Date.now();
+    const model = { provider: candidate.provider, model: candidate.model, operation: input.errorPrefix };
     try {
       let text: string;
       if (candidate.provider === "anthropic") {
@@ -385,8 +388,10 @@ async function callGeminiWithFallback(input: {
       input.agent.provider = candidate.provider;
       input.agent.model = candidate.model;
       input.agent.temperature = candidate.temperature;
+      logLineStage("ai-attempt", startedAt, { ...model, ok: true });
       return text;
     } catch (error) {
+      logLineStage("ai-attempt", startedAt, { ...model, ok: false });
       if (error instanceof SyntaxError) jsonParseFailureCount += 1;
       errors.push(`${candidate.provider}/${candidate.model}: ${error instanceof Error ? error.message : String(error)}`);
       console.warn(`${input.errorPrefix} candidate failed`, {
