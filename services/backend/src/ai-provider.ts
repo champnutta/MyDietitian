@@ -502,7 +502,6 @@ async function callAnthropicOnce(input: {
       body: JSON.stringify({
         model: input.agent.model,
         max_tokens: input.maxOutputTokens ?? (input.wantsJson ? 2048 : 1024),
-        temperature: input.agent.temperature,
         messages: [{ role: "user", content }]
       })
     });
