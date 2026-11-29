@@ -65,6 +65,12 @@ import {
   type VerifiedProfileOwner
 } from "./profile-auth.js";
 import { parsePortionAdjustmentCommand } from "./portion-adjustment.js";
+import {
+  canBeEnteralFollowUp,
+  completeEnteralMealText,
+  EnteralMealClarification,
+  resolveEnteralMeal
+} from "./enteral-meal.js";
 import { isDeleteExerciseCommand, looksLikeExerciseLog } from "./exercise-detection.js";
 import {
   bangkokLoggedAtForDayKey,
@@ -2553,6 +2559,10 @@ export const analyzeMeal = onRequest({ secrets: AI_PROVIDER_SECRETS }, async (re
       });
       return;
     }
+    if (error instanceof EnteralMealClarification) {
+      response.status(422).json({ ok: false, error: "enteral-meal-clarification", message: error.message });
+      return;
+    }
     response.status(500).json({
       ok: false,
       error: "meal-analysis-failed",
@@ -2792,19 +2802,23 @@ function didUseAiFallback(
 
 async function analyzeAndSaveMeal(
   request: AnalyzeMealRequest,
-  existingMeal?: MealLogSnapshot
+  existingMeal?: MealLogSnapshot,
+  enteralDraft?: DocumentSnapshot
 ): Promise<SavedMealAnalysis> {
+  const enteral = request.inputType === "text" && typeof request.text === "string"
+    ? resolveEnteralMeal(request.text) : null;
+  if (enteral?.kind === "clarify") throw new EnteralMealClarification(enteral.message);
+  const catalogMeal = enteral?.kind === "resolved" ? enteral : null;
   const now = Timestamp.now();
-  const aiRunRef = db.collection("aiRuns").doc();
-  const agent = await getAiAgentConfig("mealAnalysis");
-  if (!agent.enabled) {
+  const runRef = db.collection(catalogMeal ? "enteralNutritionRuns" : "aiRuns").doc();
+  const agent = catalogMeal ? null : await getAiAgentConfig("mealAnalysis");
+  if (agent && !agent.enabled) {
     throw new Error("AI mealAnalysis agent is disabled");
   }
-  const primaryProvider = agent.provider;
-  const primaryModel = agent.model;
+  const primary = agent ? { provider: agent.provider, model: agent.model } : null;
 
-  await aiRunRef.set({
-    runId: aiRunRef.id,
+  const startedRun = {
+    runId: runRef.id,
     userId: request.userId,
     canonicalUserId: request.canonicalUserId ?? request.userId,
     source: request.source,
@@ -2813,15 +2827,26 @@ async function analyzeAndSaveMeal(
     imageUrl: request.imageUrl ?? null,
     status: "running",
     createdAt: now,
-    agentId: agent.agentId,
-    provider: agent.provider,
-    promptVersion: agent.promptVersion,
-    model: agent.model
-  });
+    ...(agent && primary ? {
+      agentId: agent.agentId, provider: primary.provider, promptVersion: agent.promptVersion, model: primary.model
+    } : {})
+  };
+  if (agent) await runRef.set(startedRun);
 
   try {
-    const analysis = await callGeminiMealAnalysis(request, getAiProviderApiKeys(), agent);
-    const fallbackUsed = didUseAiFallback(agent, primaryProvider, primaryModel);
+    const analysis = agent
+      ? await callGeminiMealAnalysis(request, getAiProviderApiKeys(), agent)
+      : catalogMeal!.analysis;
+    const aiMetadata = agent && primary ? {
+      runId: runRef.id,
+      agentId: agent.agentId,
+      primaryProvider: primary.provider,
+      primaryModel: primary.model,
+      provider: agent.provider,
+      model: agent.model,
+      promptVersion: agent.promptVersion,
+      fallbackUsed: didUseAiFallback(agent, primary.provider, primary.model)
+    } : null;
     const existingData = existingMeal?.data() ?? {};
     const mealLogRef = existingMeal?.ref ?? db.collection("mealLogs").doc();
     const savedAt = Timestamp.now();
@@ -2848,22 +2873,15 @@ async function analyzeAndSaveMeal(
         carbsG: Number(analysis.nutrients.carbs_g) || 0,
         fatG: Number(analysis.nutrients.fat_g) || 0,
         fiberG: Number(analysis.nutrients.fiber_g) || 0,
-        sugarG: Number(analysis.nutrients.sugar_g) || 0
+        sugarG: catalogMeal ? null : Number(analysis.nutrients.sugar_g) || 0
       },
       healthRating: {
-        score: Math.max(1, Math.min(10, Number(analysis.health_rating.score) || 5)),
+        score: catalogMeal ? null : Math.max(1, Math.min(10, Number(analysis.health_rating.score) || 5)),
         commentTh: analysis.health_rating.comment
       },
-      ai: {
-        runId: aiRunRef.id,
-        agentId: agent.agentId,
-        primaryProvider,
-        primaryModel,
-        provider: agent.provider,
-        model: agent.model,
-        promptVersion: agent.promptVersion,
-        fallbackUsed
-      },
+      ...(catalogMeal ? { nutritionSource: { ...catalogMeal.source, runId: runRef.id } } :
+        existingData.nutritionSource ? { nutritionSource: null } : {}),
+      ai: aiMetadata,
       loggedAt,
       createdAt: existingData.createdAt ?? savedAt,
       updatedAt: savedAt
@@ -2877,43 +2895,51 @@ async function analyzeAndSaveMeal(
     // particular, editing or backdating a historical entry must never advance
     // (or reset) today's streak.
     const canonicalUserId = request.canonicalUserId ?? request.userId;
-    let streak: ReturnType<typeof normalizeStreak> | Awaited<ReturnType<typeof updateMealStreak>>;
-    if (existingMeal) {
-      streak = normalizeStreak(existingData);
-    } else if (isBackdated) {
-      streak = await readProfileStreak(canonicalUserId);
-    } else {
-      streak = await updateMealStreak(canonicalUserId, loggedAt instanceof Timestamp ? loggedAt : Timestamp.fromDate(loggedAt as Date));
-    }
-    const mealLogWithStreak = {
-      ...mealLog,
-      streak
+    const withStreak = async (transaction?: Transaction) => {
+      if (existingMeal) return { ...mealLog, streak: normalizeStreak(existingData) };
+      if (isBackdated) return { ...mealLog, streak: await readProfileStreak(canonicalUserId, transaction) };
+      const loggedAtTimestamp = loggedAt instanceof Timestamp ? loggedAt : Timestamp.fromDate(loggedAt as Date);
+      const streak = transaction ? await stageMealStreak(transaction, canonicalUserId, loggedAtTimestamp) :
+        await updateMealStreak(canonicalUserId, loggedAtTimestamp);
+      return { ...mealLog, streak };
+    };
+    const completedRun = {
+      status: "completed",
+      mealLogId: mealLogRef.id,
+      completedAt: savedAt,
+      output: analysis,
+      ...(isBackdated ? { backdated: true, intendedDayKey } : {})
     };
 
+    if (catalogMeal) {
+      const saved = await db.runTransaction(async (transaction) => {
+        if (enteralDraft) {
+          const currentDraft = await transaction.get(enteralDraft.ref);
+          if (!enteralDraft.updateTime || !currentDraft.updateTime?.isEqual(enteralDraft.updateTime)) {
+            throw new EnteralMealClarification("รายการที่รอยืนยันเปลี่ยนไปแล้วครับ หากต้องการบันทึกอีกมื้อ ให้พิมพ์ชื่อรุ่นและปริมาณในข้อความเดียวครับ");
+          }
+        }
+        const savedMeal = await withStreak(transaction);
+        transaction.set(mealLogRef, savedMeal, { merge: Boolean(existingMeal) });
+        transaction.create(runRef, { ...startedRun, ...completedRun, nutritionSource: catalogMeal.source });
+        if (enteralDraft) transaction.delete(enteralDraft.ref);
+        return savedMeal;
+      });
+      return { runId: runRef.id, mealLogId: mealLogRef.id, mealLog: saved };
+    }
+
+    const mealLogWithStreak = await withStreak();
     if (existingMeal) {
       await mealLogRef.set(mealLogWithStreak, { merge: true });
     } else {
       await mealLogRef.set(mealLogWithStreak);
     }
-    await aiRunRef.set(
-      {
-        status: "completed",
-        mealLogId: mealLogRef.id,
-        primaryProvider,
-        primaryModel,
-        provider: agent.provider,
-        model: agent.model,
-        fallbackUsed,
-        completedAt: savedAt,
-        output: analysis,
-        ...(isBackdated ? { backdated: true, intendedDayKey } : {})
-      },
-      { merge: true }
-    );
+    await runRef.set({ ...completedRun, ...aiMetadata }, { merge: true });
 
-    return { runId: aiRunRef.id, mealLogId: mealLogRef.id, mealLog: mealLogWithStreak };
+    return { runId: runRef.id, mealLogId: mealLogRef.id, mealLog: mealLogWithStreak };
   } catch (error) {
-    await aiRunRef.set(
+    if (catalogMeal) throw error;
+    await runRef.set(
       error instanceof MealImageUnclearError
         ? {
             status: "not-analyzable",
@@ -2953,66 +2979,73 @@ function resolveMealLoggedAt(
   };
 }
 
-async function readProfileStreak(canonicalUserId: string) {
-  const profileSnap = await db.collection("profiles").doc(canonicalUserId).get();
+async function readProfileStreak(canonicalUserId: string, transaction?: Transaction) {
+  const profileRef = db.collection("profiles").doc(canonicalUserId);
+  const profileSnap = transaction ? await transaction.get(profileRef) : await profileRef.get();
   return normalizeStreak(profileSnap.exists ? profileSnap.data() ?? {} : {});
 }
 
 async function updateMealStreak(
   canonicalUserId: string,
   loggedAt: Timestamp
+): ReturnType<typeof stageMealStreak> {
+  return db.runTransaction((transaction) => stageMealStreak(transaction, canonicalUserId, loggedAt));
+}
+
+async function stageMealStreak(
+  transaction: Transaction,
+  canonicalUserId: string,
+  loggedAt: Timestamp
 ): Promise<{ count: number; lastMealLogDayKey: string; status: "started" | "continued" | "same-day" | "reset" }> {
   const profileRef = db.collection("profiles").doc(canonicalUserId);
   const dayKey = formatBangkokIsoDayKey(loggedAt.toDate());
 
-  return db.runTransaction(async (transaction) => {
-    const profileSnap = await transaction.get(profileRef);
-    const profile = profileSnap.exists ? profileSnap.data() ?? {} : {};
-    const previousStreak = (profile.streak ?? {}) as Record<string, unknown>;
-    const previousDayKey = String(previousStreak.lastMealLogDayKey ?? "");
-    const previousCount = Math.max(0, Number(previousStreak.count ?? 0));
+  const profileSnap = await transaction.get(profileRef);
+  const profile = profileSnap.exists ? profileSnap.data() ?? {} : {};
+  const previousStreak = (profile.streak ?? {}) as Record<string, unknown>;
+  const previousDayKey = String(previousStreak.lastMealLogDayKey ?? "");
+  const previousCount = Math.max(0, Number(previousStreak.count ?? 0));
 
-    let nextCount = 1;
-    let status: "started" | "continued" | "same-day" | "reset" = "started";
-    if (previousDayKey === dayKey) {
-      nextCount = previousCount || 1;
-      status = "same-day";
-    } else if (previousDayKey === getPreviousDayKey(dayKey)) {
-      nextCount = previousCount + 1;
-      status = "continued";
-    } else if (previousDayKey) {
-      nextCount = 1;
-      status = "reset";
-    }
+  let nextCount = 1;
+  let status: "started" | "continued" | "same-day" | "reset" = "started";
+  if (previousDayKey === dayKey) {
+    nextCount = previousCount || 1;
+    status = "same-day";
+  } else if (previousDayKey === getPreviousDayKey(dayKey)) {
+    nextCount = previousCount + 1;
+    status = "continued";
+  } else if (previousDayKey) {
+    nextCount = 1;
+    status = "reset";
+  }
 
-    const now = Timestamp.now();
-    const streak = {
-      count: nextCount,
-      lastMealLogDayKey: dayKey,
-      updatedAt: now
-    };
-    transaction.set(
-      profileRef,
-      {
-        userId: canonicalUserId,
-        canonicalUserId,
-        streak,
-        updatedAt: now
-      },
-      { merge: true }
-    );
-    transaction.create(db.collection("profileEvents").doc(), {
-      type: "meal-streak-updated",
+  const now = Timestamp.now();
+  const streak = {
+    count: nextCount,
+    lastMealLogDayKey: dayKey,
+    updatedAt: now
+  };
+  transaction.set(
+    profileRef,
+    {
+      userId: canonicalUserId,
       canonicalUserId,
-      previousDayKey: previousDayKey || null,
-      previousCount,
-      status,
       streak,
-      createdAt: now
-    });
-
-    return { count: nextCount, lastMealLogDayKey: dayKey, status };
+      updatedAt: now
+    },
+    { merge: true }
+  );
+  transaction.create(db.collection("profileEvents").doc(), {
+    type: "meal-streak-updated",
+    canonicalUserId,
+    previousDayKey: previousDayKey || null,
+    previousCount,
+    status,
+    streak,
+    createdAt: now
   });
+
+  return { count: nextCount, lastMealLogDayKey: dayKey, status };
 }
 
 async function analyzeAndSaveExercise(request: AnalyzeExerciseRequest): Promise<SavedExerciseAnalysis> {
@@ -3364,11 +3397,16 @@ async function handleLineEvent(event: LineEvent) {
   }
 
   const intentDayKey = backdateFromText ? null : await readBackdateIntent(canonicalUserId);
-  const loggedAtDayKey = backdateFromText?.dayKey ?? intentDayKey ?? undefined;
-  const mealText = backdateFromText?.mealText || text;
-
   try {
-    await showLoadingAnimation(lineUserId, 15);
+    const meal = await resolveLineEnteralMeal(
+      event, canonicalUserId, backdateFromText?.mealText || text, backdateFromText?.dayKey, intentDayKey ?? undefined
+    );
+    if ("question" in meal) {
+      await replyToLine(replyToken, meal.question);
+      return { ok: true, type: event.type, canonicalUserId, status: "enteral-meal-clarification" };
+    }
+    const { mealText, loggedAtDayKey, catalog, draft } = meal;
+    if (!catalog) await showLoadingAnimation(lineUserId, 15);
     const saved = await analyzeAndSaveMeal({
       userId: canonicalUserId,
       canonicalUserId,
@@ -3376,8 +3414,8 @@ async function handleLineEvent(event: LineEvent) {
       inputType: "text",
       text: mealText,
       loggedAtDayKey
-    });
-    if (intentDayKey) await markBackdateIntentUsed(canonicalUserId);
+    }, undefined, draft);
+    if (intentDayKey && intentDayKey === loggedAtDayKey) await markBackdateIntentUsed(canonicalUserId);
 
     await replyWithMealCard(replyToken, canonicalUserId, lineUserId, { ...saved.mealLog, id: saved.mealLogId });
     return {
@@ -3392,6 +3430,10 @@ async function handleLineEvent(event: LineEvent) {
       loggedAtDayKey: loggedAtDayKey ?? null
     };
   } catch (error) {
+    if (error instanceof EnteralMealClarification) {
+      await replyToLine(replyToken, error.message);
+      return { ok: true, type: event.type, canonicalUserId, status: "enteral-meal-clarification" };
+    }
     await replyToLine(replyToken, "ขออภัยครับ ระบบวิเคราะห์อาหารขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง");
     return {
       ok: false,
@@ -3400,6 +3442,57 @@ async function handleLineEvent(event: LineEvent) {
       error: error instanceof Error ? error.message : String(error)
     };
   }
+}
+
+async function resolveLineEnteralMeal(
+  event: LineEvent,
+  canonicalUserId: string,
+  text: string,
+  explicitDayKey?: string,
+  intentDayKey?: string
+): Promise<{ question: string } | { mealText: string; loggedAtDayKey?: string; catalog: boolean; draft?: DocumentSnapshot }> {
+  const direct = resolveEnteralMeal(text);
+  const followUp = canBeEnteralFollowUp(text);
+  if (direct.kind === "other" && !followUp) {
+    return { mealText: text, loggedAtDayKey: explicitDayKey ?? intentDayKey, catalog: false };
+  }
+
+  const conversation = event.source?.groupId ?? event.source?.roomId ?? event.source?.userId ?? "";
+  const key = createHash("sha256").update(JSON.stringify([canonicalUserId, conversation])).digest("hex");
+  const ref = db.collection("enteralMealDrafts").doc(key);
+  const eventAtMs = event.timestamp ?? Date.now();
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    const pending = snapshot.data();
+    const recent = pending && pending.expiresAt.toMillis() > Date.now();
+    const ordered = recent && pending.eventAtMs <= eventAtMs;
+    const completedText = ordered ? completeEnteralMealText(pending.text, text) : null;
+    const mealText = completedText ?? text;
+    const result = completedText ? resolveEnteralMeal(completedText) : direct;
+    const loggedAtDayKey = explicitDayKey ?? (completedText ? pending?.loggedAtDayKey ?? undefined : intentDayKey);
+
+    if (result.kind === "clarify") {
+      if (!recent || ordered) {
+        if (result.draft) {
+          transaction.set(ref, {
+            text: mealText,
+            loggedAtDayKey: loggedAtDayKey ?? null,
+            eventAtMs,
+            expiresAt: Timestamp.fromMillis(Date.now() + 15 * 60 * 1000)
+          });
+        } else if (pending) {
+          transaction.delete(ref);
+        }
+      }
+      return { question: result.message };
+    }
+    if (pending && !recent) transaction.delete(ref);
+    if (result.kind === "other") {
+      const previous = ordered ? resolveEnteralMeal(pending.text) : null;
+      return { question: previous?.kind === "clarify" ? previous.message : "ขอชื่ออาหารและปริมาณพร้อมหน่วยในข้อความเดียวครับ ยังไม่ได้บันทึกรายการนี้ครับ" };
+    }
+    return { mealText, loggedAtDayKey, catalog: true, draft: completedText ? snapshot : undefined };
+  });
 }
 
 async function markLineMessageIfNew(messageId: string): Promise<boolean> {
@@ -4156,7 +4249,7 @@ async function handleLineTextCommand(
   }
 
   const portionAdjustment = parsePortionAdjustmentCommand(text);
-  if (portionAdjustment) {
+  if (portionAdjustment && resolveEnteralMeal(text).kind === "other" && !canBeEnteralFollowUp(text)) {
     const readiness = await getUserReadiness(canonicalUserId);
     if (!readiness.profileComplete) {
       await replyWithOnboarding(replyToken, lineUserId);
@@ -4187,7 +4280,7 @@ async function handleLineTextCommand(
     const result = await replaceLatestMealWithCorrection(canonicalUserId, correctionText, text);
     await replyToLine(replyToken, result.message);
     return {
-      status: result.corrected ? "meal-correction-applied" : "meal-correction-not-found",
+      status: result.clarification ? "enteral-meal-clarification" : result.corrected ? "meal-correction-applied" : "meal-correction-not-found",
       runId: result.runId,
       mealLogId: result.mealLogId
     };
@@ -5748,7 +5841,7 @@ async function adjustMealPortion(
     carbsG: Math.round(Number(baseNutrients.carbsG ?? 0) * adjustment.ratio),
     fatG: Math.round(Number(baseNutrients.fatG ?? 0) * adjustment.ratio),
     fiberG: Number((Number(baseNutrients.fiberG ?? 0) * adjustment.ratio).toFixed(1)),
-    sugarG: Number((Number(baseNutrients.sugarG ?? 0) * adjustment.ratio).toFixed(1))
+    sugarG: baseNutrients.sugarG === null ? null : Number((Number(baseNutrients.sugarG ?? 0) * adjustment.ratio).toFixed(1))
   };
   const originalName = String(data.mealNameTh ?? data.mealNameEn ?? "รายการอาหาร");
 
@@ -5849,7 +5942,7 @@ async function subtractLatestMealLeftover(input: {
       carbsG: Math.max(0, Math.round(Number(nutrients.carbsG ?? 0) - leftoverNutrients.carbsG)),
       fatG: Math.max(0, Math.round(Number(nutrients.fatG ?? 0) - leftoverNutrients.fatG)),
       fiberG: Math.max(0, Number((Number(nutrients.fiberG ?? 0) - leftoverNutrients.fiberG).toFixed(1))),
-      sugarG: Math.max(0, Number((Number(nutrients.sugarG ?? 0) - leftoverNutrients.sugarG).toFixed(1)))
+      sugarG: nutrients.sugarG === null ? null : Math.max(0, Number((Number(nutrients.sugarG ?? 0) - leftoverNutrients.sugarG).toFixed(1)))
     };
     const previousAdjustments = Array.isArray(data.adjustments) ? data.adjustments : [];
     const savedAt = Timestamp.now();
@@ -5931,7 +6024,7 @@ function subtractNutrients(
     carbsG: Math.max(0, Math.round(Number(nutrients.carbsG ?? 0) - leftover.carbsG)),
     fatG: Math.max(0, Math.round(Number(nutrients.fatG ?? 0) - leftover.fatG)),
     fiberG: Math.max(0, Number((Number(nutrients.fiberG ?? 0) - leftover.fiberG).toFixed(1))),
-    sugarG: Math.max(0, Number((Number(nutrients.sugarG ?? 0) - leftover.sugarG).toFixed(1)))
+    sugarG: nutrients.sugarG === null ? null : Math.max(0, Number((Number(nutrients.sugarG ?? 0) - leftover.sugarG).toFixed(1)))
   };
 }
 
@@ -6110,7 +6203,7 @@ async function replaceLatestMealWithCorrection(
   correctedText: string,
   originalCommandText: string,
   selectedMeal?: MealLogSnapshot
-): Promise<{ corrected: boolean; message: string; runId?: string; mealLogId?: string }> {
+): Promise<{ corrected: boolean; message: string; clarification?: true; runId?: string; mealLogId?: string }> {
   const latest = selectedMeal ?? await getLatestMealLog(userId);
   if (!latest) {
     return { corrected: false, message: "ไม่พบรายการอาหารให้แก้ไขครับ" };
@@ -6119,10 +6212,20 @@ async function replaceLatestMealWithCorrection(
   const previousData = latest.data();
   if (!previousData) return { corrected: false, message: "ไม่พบข้อมูลรายการอาหารให้แก้ไขครับ" };
 
+  const enteral = resolveEnteralMeal(correctedText);
+  if (enteral.kind === "clarify") {
+    return {
+      corrected: false,
+      clarification: true,
+      message: enteral.message + (selectedMeal ? " กรุณาเติมข้อมูลในช่องแก้ไขแล้วกดบันทึกอีกครั้งครับ" :
+        " กรุณาพิมพ์คำสั่งแก้ไขพร้อมชื่อรุ่นและปริมาณในข้อความเดียวครับ")
+    };
+  }
+
   // Prefer re-analysing the ORIGINAL photo (portion + side items stay intact),
   // anchoring identity to the user's correction. Fall back to text-only when the
   // original was not an image or the LINE content is no longer downloadable.
-  const originalMessageId = previousData.inputType === "image"
+  const originalMessageId = enteral.kind === "other" && previousData.inputType === "image"
     ? parseLineMessageId(previousData.imageUrl)
     : null;
   const imageSaved = originalMessageId
@@ -6158,7 +6261,7 @@ async function replaceLatestMealWithCorrection(
         originalCommandText,
         correctedText,
         correctedAt: now,
-        aiRunId: saved.runId
+        ...(enteral.kind === "resolved" ? { enteralRunId: saved.runId } : { aiRunId: saved.runId })
       }],
       updatedAt: now
     },
@@ -6771,7 +6874,7 @@ function formatLeftoverSubtractionReply(
   mealName: string,
   leftoverName: string,
   leftoverNutrients: Record<string, number>,
-  updatedNutrients: Record<string, number>
+  updatedNutrients: Record<string, number | null>
 ): string {
   return [
     "หักลบของเหลือเรียบร้อยครับ",
@@ -7314,7 +7417,7 @@ function formatMealReply(mealLog: Record<string, unknown>): string {
 
   const lines = [
     `บันทึกแล้ว: ${mealName}`,
-    `${kcal} kcal · คะแนน ${rating.score ?? "-"}/10`,
+    mealLog.nutritionSource ? `${kcal} kcal` : `${kcal} kcal · คะแนน ${rating.score ?? "-"}/10`,
     `โปรตีน ${Math.round(nutrients.proteinG ?? 0)}g · คาร์บ ${Math.round(nutrients.carbsG ?? 0)}g · ไขมัน ${Math.round(nutrients.fatG ?? 0)}g · ไฟเบอร์ ${Number(nutrients.fiberG ?? 0).toFixed(1)}g`,
     streakLine
   ];
@@ -7439,6 +7542,7 @@ function buildMealReplyMessage(
   const streakCount = streak.count;
   const comment = String(rating.commentTh ?? "").trim();
   const portionDescription = String(mealLog.portionDescription ?? "").trim();
+  const hasCatalogSource = Boolean(mealLog.nutritionSource);
   const scoreChip = flexHealthScoreChip(rating.score);
   const mealName = String(mealLog.mealNameTh ?? mealLog.mealNameEn ?? "มื้ออาหาร");
   const isBackdated = Boolean(mealLog.backdated);
@@ -7486,7 +7590,7 @@ function buildMealReplyMessage(
       spacing: "sm",
       contents: [
         { type: "text", text: mealName, weight: "bold", size: "md", color: FLEX_CUSTOMER.ink, flex: 1, wrap: true, maxLines: 2 },
-        {
+        ...(!hasCatalogSource ? [{
           type: "box",
           layout: "vertical",
           flex: 0,
@@ -7496,7 +7600,7 @@ function buildMealReplyMessage(
           paddingStart: "10px",
           paddingEnd: "10px",
           contents: [{ type: "text", text: `${rating.score ?? "-"}/10`, size: "sm", weight: "bold", color: scoreChip.color, align: "center" }]
-        }
+        }] : [])
       ]
     },
     {
@@ -7527,7 +7631,7 @@ function buildMealReplyMessage(
       paddingAll: "12px",
       margin: "md",
       contents: [
-        { type: "text", text: "AI ประเมิน", size: "xs", weight: "bold", color: FLEX_CUSTOMER.greenDeep, margin: "none" },
+        { type: "text", text: hasCatalogSource ? "ปริมาณและแหล่งข้อมูล" : "AI ประเมิน", size: "xs", weight: "bold", color: FLEX_CUSTOMER.greenDeep, margin: "none" },
         { type: "text", text: portionDescription, size: "sm", color: FLEX_CUSTOMER.ink, margin: "sm", wrap: true }
       ]
     });
@@ -7918,8 +8022,9 @@ async function listMealHistoryItems(userId: string, startDate: Date, endDate: Da
         carbsG: Number(nutrients.carbsG ?? 0),
         fatG: Number(nutrients.fatG ?? 0),
         fiberG: Number(nutrients.fiberG ?? 0),
-        sugarG: Number(nutrients.sugarG ?? 0)
+        sugarG: nutrients.sugarG === null ? null : Number(nutrients.sugarG ?? 0)
       },
+      ...(data.nutritionSource ? { nutritionSource: data.nutritionSource } : {}),
       healthRating: data.healthRating ?? null,
       correction: data.correction ?? null,
       adjustments: adjustments.map((adjustment: Record<string, unknown>, index: number) => ({

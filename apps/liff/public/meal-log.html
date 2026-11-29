@@ -40,7 +40,7 @@
         <label style="margin-top:18px">หรือถ่ายรูปอาหาร</label>
         <label class="camera" for="imageInput"><span>📷</span><b>ถ่ายรูปหรือเลือกจากอัลบั้ม</b><small>JPEG / PNG / WebP / HEIC / HEIF</small></label>
         <input class="hidden" id="imageInput" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif" capture="environment">
-        <img class="hidden preview" id="previewImage" alt="ภาพอาหารที่เลือก">
+        <div id="preview"></div>
         <button class="primary" id="save" type="button">บันทึกมื้อนี้</button>
         <button class="secondary" id="close" type="button">กลับไปที่แชต</button>
       </section>
@@ -116,16 +116,18 @@
         if (!file) return;
         const selection = ++imageSelection;
         state.image = null;
-        $("previewImage").classList.add("hidden");
-        $("previewImage").removeAttribute("src");
+        $("preview").replaceChildren();
         $("save").disabled = true;
         setStatus("กำลังเตรียมรูปภาพ…");
         try {
           const image = await MDImage.prepare(file);
           if (selection !== imageSelection) return;
           state.image = image;
-          $("previewImage").src = image.dataUrl;
-          $("previewImage").classList.remove("hidden");
+          const previewImage = document.createElement("img");
+          previewImage.className = "preview";
+          previewImage.alt = "ภาพอาหารที่เลือก";
+          previewImage.src = image.dataUrl;
+          $("preview").replaceChildren(previewImage);
           setStatus("");
         } catch (error) {
           if (selection !== imageSelection) return;
@@ -149,8 +151,8 @@
             source: "line",
             loggedAtDayKey: dayKey
           };
-          if (state.file) {
-            const image = await compressImage(state.file);
+          if (state.image) {
+            const image = state.image;
             body.inputType = "image";
             body.imageBase64 = image.base64;
             body.mimeType = image.mimeType;

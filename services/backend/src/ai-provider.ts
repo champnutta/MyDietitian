@@ -622,9 +622,9 @@ function delay(ms: number): Promise<void> {
 function buildMealPrompt(request: AnalyzeMealRequest): string {
   const inputHint = request.inputType === "image"
     ? `STEP 1 — Inventory: scan the WHOLE image and list every distinct edible item, in EVERY container (the main bowl/plate AND any side dish, bag, or packet beside it). When more than one protein is present (e.g. fish AND pork ribs in the same bowl), keep them as SEPARATE items — do not collapse different-looking pieces into one ingredient, and do not assume the only protein is the one in the dish name.
-STEP 2 — Identify the SPECIFIC main dish from its distinctive visual cues — broth/sauce COLOR, toppings, garnishes, noodle/rice type, and cooking style.
-- Name the exact dish, e.g. "เย็นตาโฟผัดแห้ง" (recognisable by its pink fermented-tofu sauce), not the generic "ก๋วยเตี๋ยวแห้ง". If several items are present, name the main dish but list the extra proteins/sides in "portion_description".
+STEP 2 — Identify the main dish as specifically as the evidence supports. Use the combination of broth/sauce, toppings, garnishes, noodle/rice type, and cooking style. If several items are present, name the main dish and list extra proteins/sides in "portion_description".
 - Distinguish look-alikes by colour/sauce/topping: ผัดซีอิ๊ว vs ราดหน้า vs ผัดไทย, ข้าวมันไก่ vs ข้าวหมูแดง, ต้มยำ vs ต้มข่า.
+- For Thai food, name a specific dish or sauce only when distinguishing cues or explicit user information support it. Dark sauce, chili, minced meat, or a fried egg are common across many dishes and do not establish ผัดกะเพรา. For example, a combination of visible pink sauce and typical toppings can support เย็นตาโฟผัดแห้ง. When the cues cannot distinguish similar stir-fries or sauces, use an observed name such as "ข้าวกับหมูผัด" and describe the sauce as "มีซอสสีเข้มเล็กน้อย" rather than guessing its identity. Include its estimated amount and contribution to the meal.
 - Count the portion of ALL edible items ACTUALLY visible across every container (the visible amount; if it is half-eaten, count what remains). NEVER ignore a visible protein or side item just because it is not part of the dish name. If a nutrition label is visible, use its exact values.`
     : `Analyze this food the user described in Thai: "${request.text ?? ""}".
 - Estimate nutrients for the described portion. Words like "นิดเดียว", "น้อย", "ครึ่ง" mean a smaller portion (reduce calories accordingly).`;
@@ -644,7 +644,7 @@ Image quality gate:
 - For text input, always set "analysis_status" to "ok".
 
 Analysis priority:
-1. Inventory every edible item across all containers, then identify the specific main dish (as described above).
+1. Inventory every edible item across all containers, then identify the main dish at the level the evidence supports.
 2. The nutrient totals MUST be the SUM of ALL items you inventoried — every protein, side, and the contents of any separate bag/packet — not just the main dish.
 3. Hidden calories: INCLUDE the oil, sugar, coconut milk, and sauce absorbed INTO the food even if not separately visible — Thai food hides calories here. A dipping sauce (น้ำจิ้ม) is small in volume but can be high in sugar and sodium.
 4. Do NOT over-assume a visible drizzle/dressing/topping: balsamic glaze, syrup, honey, soy, and oil look alike in a photo. When it is ambiguous, do not default to "sugar" or a large oil load — pick the most neutral plausible option, keep its macro and health-score impact modest, and describe it tentatively in "portion_description" (e.g. "ราดซอสเข้ม อาจเป็นบัลซามิก/น้ำเชื่อม") instead of stating a specific sweetener or oil as fact.
