@@ -86,8 +86,8 @@ function isDailyRow(row) {
     isFiniteNumber(row.fatG) &&
     isFiniteNumber(row.fiberG) &&
     isFiniteNumber(row.burnedCalories) &&
-    isFiniteNumber(row.dynamicTargetCalories) &&
-    isFiniteNumber(row.remainingCalories);
+    (isFiniteNumber(row.dynamicTargetCalories) && isFiniteNumber(row.remainingCalories) ||
+      row.target === null && row.dynamicTargetCalories === null && row.remainingCalories === null);
 }
 
 function isFiniteNumber(value) {

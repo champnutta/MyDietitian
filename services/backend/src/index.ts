@@ -252,7 +252,9 @@ export const updateProfile = onRequest(async (request, response) => {
     const lineUserId = owner.lineUserId ?? body.profile.lineUserId;
     const firebaseAuthUid = owner.firebaseAuthUid ?? body.profile.firebaseAuthUid;
     const now = Timestamp.now();
-    await db.collection("profiles").doc(canonicalUserId).set(
+    const profileRef = db.collection("profiles").doc(canonicalUserId);
+    const profileWrite = db.batch().set(
+      profileRef,
       {
         userId: canonicalUserId,
         canonicalUserId,
@@ -266,6 +268,15 @@ export const updateProfile = onRequest(async (request, response) => {
       },
       { merge: true }
     );
+    if (body.profile.target) {
+      profileWrite.create(db.collection("profileEvents").doc(), {
+        type: "profile-target-save",
+        canonicalUserId,
+        target: body.profile.target,
+        createdAt: now
+      });
+    }
+    await profileWrite.commit();
 
     await db.collection("users").doc(canonicalUserId).set(
       {
@@ -393,8 +404,22 @@ export const saveSettingsFromWeb = onRequest(async (request, response) => {
         : {})
     };
 
+    const profileWrite = db.batch()
+      .set(db.collection("profiles").doc(canonicalUserId), profilePayload, { merge: true })
+      .create(db.collection("profileEvents").doc(), {
+        type: "web-settings-save",
+        canonicalUserId,
+        lineUserId: lineUserId ?? null,
+        firebaseAuthUid: firebaseAuthUid ?? null,
+        config: sanitizeSettingsConfigForLog(body.config),
+        target,
+        authVerified: owner.verified,
+        authProvider: owner.provider,
+        trialGranted: !subscriptionState.expiresAt && !subscriptionState.lifetime,
+        createdAt: now
+      });
     const writes: Array<Promise<unknown>> = [
-      db.collection("profiles").doc(canonicalUserId).set(profilePayload, { merge: true }),
+      profileWrite.commit(),
       db.collection("users").doc(canonicalUserId).set({
         userId: canonicalUserId,
         canonicalUserId,
@@ -420,19 +445,7 @@ export const saveSettingsFromWeb = onRequest(async (request, response) => {
         trialGranted: subscriptionState.expiresAt || subscriptionState.lifetime ? false : true,
         updatedAt: now,
         createdAt: now
-      }, { merge: true }),
-      db.collection("profileEvents").add({
-        type: "web-settings-save",
-        canonicalUserId,
-        lineUserId: lineUserId ?? null,
-        firebaseAuthUid: firebaseAuthUid ?? null,
-        config: sanitizeSettingsConfigForLog(body.config),
-        target,
-        authVerified: owner.verified,
-        authProvider: owner.provider,
-        trialGranted: !subscriptionState.expiresAt && !subscriptionState.lifetime,
-        createdAt: now
-      })
+      }, { merge: true })
     ];
 
     if (lineUserId) {
@@ -558,14 +571,14 @@ export const saveWeeklyProgram = onRequest(async (request, response) => {
     const schedule = buildProgramScheduleRows(baseline, program);
     const now = Timestamp.now();
 
-    await Promise.all([
-      db.collection("profiles").doc(canonicalUserId).set(
+    await db.batch()
+      .set(db.collection("profiles").doc(canonicalUserId),
         // lastNotifiedWeek starts at 1: week-1 is already in effect at save time,
         // so the weekly notifier only pushes when the plan advances to week 2+.
         { program: { ...program, lastNotifiedWeek: 1, updatedAt: now, createdAt: now }, updatedAt: now },
         { merge: true }
-      ),
-      db.collection("profileEvents").add({
+      )
+      .create(db.collection("profileEvents").doc(), {
         type: "weekly-program-save",
         canonicalUserId,
         lineUserId: lineUserId ?? null,
@@ -574,7 +587,7 @@ export const saveWeeklyProgram = onRequest(async (request, response) => {
         authProvider: owner.provider,
         createdAt: now
       })
-    ]);
+      .commit();
     await writeProfileAuthAudit("saveWeeklyProgram", canonicalUserId, owner);
 
     response.json({ ok: true, canonicalUserId, program, schedule });
@@ -626,10 +639,15 @@ export const cancelWeeklyProgram = onRequest(async (request, response) => {
       (body.lineUserId || body.userId.startsWith("U") ? await resolveLineCanonicalUserId(body.lineUserId ?? body.userId) : body.userId);
     const now = Timestamp.now();
 
-    await db.collection("profiles").doc(canonicalUserId).set(
-      { program: { status: "completed", updatedAt: now }, updatedAt: now },
-      { merge: true }
-    );
+    await db.batch()
+      .set(db.collection("profiles").doc(canonicalUserId),
+        { program: { status: "completed", updatedAt: now }, updatedAt: now }, { merge: true })
+      .create(db.collection("profileEvents").doc(), {
+        type: "weekly-program-end",
+        canonicalUserId,
+        createdAt: now
+      })
+      .commit();
 
     response.json({ ok: true, canonicalUserId });
   } catch (error) {
@@ -1059,37 +1077,64 @@ export const getDashboardData = onRequest(async (request, response) => {
   try {
     const dashboardOwner = await resolveDashboardCanonicalUserId(request, body);
     const canonicalUserId = dashboardOwner.canonicalUserId;
-    const { startDate, endDate } = resolveDashboardRange(body);
+    const now = new Date();
+    const today = bangkokDateString(now);
+    const { startDate, endDate } = resolveDashboardRange(body, now);
     const history = buildDailyHistory(startDate, endDate);
     const profileSnap = await db.collection("profiles").doc(canonicalUserId).get();
     const profile = profileSnap.exists ? profileSnap.data() ?? {} : {};
-    const target = resolveEffectiveTarget(profile);
+    const target = resolveEffectiveTarget(profile, now);
+    const currentPlan = normalizeProgram(profile);
+    const currentTarget = dashboardTargetForDay(today, readDashboardBaseTarget(profile), currentPlan);
 
-    await fillMealHistory(canonicalUserId, startDate, endDate, history);
-    await fillExerciseHistory(canonicalUserId, startDate, endDate, history);
-    await fillWeightHistory(canonicalUserId, startDate, endDate, history);
+    const [targetEvents] = await Promise.all([
+      listDashboardTargetEvents(canonicalUserId),
+      fillMealHistory(canonicalUserId, startDate, endDate, history),
+      fillExerciseHistory(canonicalUserId, startDate, endDate, history),
+      fillWeightHistory(canonicalUserId, startDate, endDate, history)
+    ]);
 
-    const labels = Object.keys(history);
-    const calories = labels.map((key) => history[key].cal);
-    const weights = labels.map((key) => history[key].weight);
-    const fats = labels.map((key) => history[key].fat);
-    const muscles = labels.map((key) => history[key].muscle);
-    const devices = labels.map((key) => history[key].device);
+    const dayKeys = Object.keys(history);
+    const labels = dayKeys.map((day) => `${day.slice(8)}/${day.slice(5, 7)}`);
+    const calories = dayKeys.map((day) => history[day].cal);
+    const weights = dayKeys.map((day) => history[day].weight);
+    const fats = dayKeys.map((day) => history[day].fat);
+    const muscles = dayKeys.map((day) => history[day].muscle);
+    const devices = dayKeys.map((day) => history[day].device);
     const macros = {
-      p: labels.map((key) => history[key].p),
-      c: labels.map((key) => history[key].c),
-      f: labels.map((key) => history[key].f),
-      fib: labels.map((key) => history[key].fib)
+      p: dayKeys.map((day) => history[day].p),
+      c: dayKeys.map((day) => history[day].c),
+      f: dayKeys.map((day) => history[day].f),
+      fib: dayKeys.map((day) => history[day].fib)
     };
 
-    const tdeeLine = labels.map((key) => target.cal + history[key].burn);
-    const totalCal = calories.reduce((sum, value) => sum + value, 0);
-    const activeDays = calories.filter((value) => value > 0).length || 1;
-    const successDays = labels.filter((key) => {
-      const intake = history[key].cal;
-      const limit = target.cal + history[key].burn + 100;
-      return intake > 0 && intake <= limit;
-    }).length;
+    const historicalTargets = resolveDashboardTargetHistory(dayKeys, targetEvents, profile);
+    const daily = dayKeys.map((isoDate, index) => {
+      const bucket = history[isoDate];
+      const goal = isoDate === today ? currentTarget : historicalTargets[index];
+      const dynamicTargetCalories = goal ? goal.cal + bucket.burn : null;
+      return {
+        date: labels[index],
+        isoDate,
+        calories: bucket.cal,
+        proteinG: bucket.p,
+        carbsG: bucket.c,
+        fatG: bucket.f,
+        fiberG: bucket.fib,
+        hasMealLog: bucket.hasMealLog,
+        burnedCalories: bucket.burn,
+        target: goal,
+        dynamicTargetCalories,
+        remainingCalories: dynamicTargetCalories === null ? null : dynamicTargetCalories - bucket.cal,
+        weightKg: bucket.weight,
+        bodyFatPct: bucket.fat,
+        muscleMassKg: bucket.muscle,
+        deviceName: bucket.device
+      };
+    });
+    const loggedDays = daily.filter((day) => day.hasMealLog);
+    const comparableDays = loggedDays.filter((day) => day.isoDate < today && day.remainingCalories !== null);
+    const successDays = comparableDays.filter((day) => Math.abs(day.remainingCalories!) <= 100).length;
 
     let currentWeight = 0;
     for (let index = weights.length - 1; index >= 0; index -= 1) {
@@ -1104,32 +1149,6 @@ export const getDashboardData = onRequest(async (request, response) => {
       listExerciseHistoryItems(canonicalUserId, startDate, endDate),
       listWeightHistoryItems(canonicalUserId, startDate, endDate)
     ]);
-    const daily = [];
-    const cursor = new Date(startDate);
-    while (cursor <= endDate) {
-      const key = formatDayKey(cursor);
-      const bucket = history[key];
-      if (bucket) {
-        daily.push({
-          date: key,
-          isoDate: formatBangkokIsoDayKey(cursor),
-          calories: bucket.cal,
-          proteinG: bucket.p,
-          carbsG: bucket.c,
-          fatG: bucket.f,
-          fiberG: bucket.fib,
-          burnedCalories: bucket.burn,
-          dynamicTargetCalories: target.cal + bucket.burn,
-          remainingCalories: target.cal + bucket.burn - bucket.cal,
-          weightKg: bucket.weight,
-          bodyFatPct: bucket.fat,
-          muscleMassKg: bucket.muscle,
-          deviceName: bucket.device
-        });
-      }
-      cursor.setDate(cursor.getDate() + 1);
-    }
-
     response.json({
       ok: true,
       canonicalUserId,
@@ -1146,15 +1165,17 @@ export const getDashboardData = onRequest(async (request, response) => {
         streak: normalizeStreak(profile)
       },
       program: target.program,
+      dashboardProgram: buildDashboardProgram(currentPlan, today),
       current: { weight: currentWeight, streak: normalizeStreak(profile) },
       labels,
       calories,
       bodyData: { weight: weights, fat: fats, muscle: muscles, devices },
-      tdeeLine,
+      tdeeLine: daily.map((day) => day.dynamicTargetCalories),
       macros,
       stats: {
-        avgCal: totalCal / activeDays,
-        totalDays: activeDays,
+        avgCal: loggedDays.reduce((sum, day) => sum + day.calories, 0) / (loggedDays.length || 1),
+        totalDays: loggedDays.length,
+        comparableDays: comparableDays.length,
         successDays
       },
       daily,
@@ -7886,13 +7907,14 @@ type DailyHistory = Record<string, {
   f: number;
   fib: number;
   burn: number;
+  hasMealLog: boolean;
   weight: number | null;
   fat: number | null;
   muscle: number | null;
   device: string | null;
 }>;
 
-function resolveDashboardRange(request: DashboardDataRequest): { startDate: Date; endDate: Date } {
+function resolveDashboardRange(request: DashboardDataRequest, now: Date): { startDate: Date; endDate: Date } {
   if (request.option === "custom" && request.customStartStr && request.customEndStr) {
     const startDate = new Date(request.customStartStr);
     const endDate = new Date(request.customEndStr);
@@ -7907,7 +7929,7 @@ function resolveDashboardRange(request: DashboardDataRequest): { startDate: Date
   // offsetDays shifts the window backward so the trend view can page through
   // older periods.
   const offset = Math.max(0, Math.floor(Number(request.offsetDays) || 0));
-  const today = getBangkokDayRange(new Date());
+  const today = getBangkokDayRange(now);
   const endDate = new Date(today.endDate.getTime() - offset * dayMs);
   const startDate = new Date(today.startDate.getTime() - (offset + days - 1) * dayMs);
   return { startDate, endDate };
@@ -7918,19 +7940,20 @@ function buildDailyHistory(startDate: Date, endDate: Date): DailyHistory {
   const cursor = new Date(startDate);
 
   while (cursor <= endDate) {
-    history[formatDayKey(cursor)] = {
+    history[bangkokDateString(cursor)] = {
       cal: 0,
       p: 0,
       c: 0,
       f: 0,
       fib: 0,
       burn: 0,
+      hasMealLog: false,
       weight: null,
       fat: null,
       muscle: null,
       device: null
     };
-    cursor.setDate(cursor.getDate() + 1);
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
 
   return history;
@@ -7949,6 +7972,7 @@ async function fillMealHistory(userId: string, startDate: Date, endDate: Date, h
     const key = timestampDayKey(data.loggedAt);
     if (!key || !history[key]) return;
     const nutrients = data.nutrients ?? {};
+    history[key].hasMealLog = true;
     history[key].cal += Number(nutrients.caloriesKcal ?? 0);
     history[key].p += Number(nutrients.proteinG ?? 0);
     history[key].c += Number(nutrients.carbsG ?? 0);
@@ -8272,12 +8296,112 @@ function buildProgramScheduleRows(baseline: ProgramBaseline, program: WeeklyProg
   return rows;
 }
 
+const DASHBOARD_TARGET_EVENT_TYPES = [
+  "profile-target-save", "web-settings-save", "target-update-confirmed", "manual-line-setup",
+  "weekly-program-save", "weekly-program-end"
+];
+
+type DashboardBaseTarget = ReturnType<typeof normalizeTarget>;
+type DashboardTargetEvent = { type: string; time: number; target?: unknown; program?: unknown };
+
+async function listDashboardTargetEvents(canonicalUserId: string): Promise<DashboardTargetEvent[]> {
+  const snapshot = await db.collection("profileEvents")
+    .where("canonicalUserId", "==", canonicalUserId)
+    .where("type", "in", DASHBOARD_TARGET_EVENT_TYPES)
+    .select("type", "createdAt", "target", "program")
+    .get();
+  return snapshot.docs.flatMap((doc) => {
+    const { type, createdAt, target, program } = doc.data();
+    const time = normalizeTimestamp(createdAt)?.toMillis();
+    return time === undefined ? [] : [{ type, time, target, program }];
+  });
+}
+
+function readDashboardBaseTarget(profile: Record<string, unknown>): DashboardBaseTarget | null {
+  const target = normalizeTarget(profile);
+  return target.cal > 0 && Object.values(target).every(Number.isFinite) ? target : null;
+}
+
+function dashboardTargetForDay(day: string, base: DashboardBaseTarget | null, program: WeeklyProgram | null) {
+  const daysIn = program ? daysBetweenDateStrings(program.startDate, day) : -1;
+  if (!program || daysIn < 0 || daysIn >= program.weeks * 7) {
+    return base ? { ...base, program: null } : null;
+  }
+  const weekIndex = Math.floor(daysIn / 7);
+  const { calories, proteinG, carbsG, fatG, fiberG } = applyProgramWeek(program.baseline, program, weekIndex);
+  return {
+    cal: calories, p: proteinG, c: carbsG, f: fatG, fib: fiberG,
+    program: { type: program.type, week: weekIndex + 1, weeks: program.weeks }
+  };
+}
+
+function resolveDashboardTargetHistory(dayKeys: string[], recorded: DashboardTargetEvent[], profile: Record<string, unknown>) {
+  const events = [...recorded];
+  const latestProgram = (profile.program ?? {}) as Record<string, unknown>;
+  // Older manual cancellations only recorded the end on the latest profile map.
+  // Only replay it if the corresponding save is present in the event history.
+  const lastSavedAt = normalizeTimestamp(latestProgram.createdAt)?.toMillis();
+  const lastUpdatedAt = normalizeTimestamp(latestProgram.updatedAt)?.toMillis();
+  if (latestProgram.status === "completed" && lastSavedAt !== undefined && lastUpdatedAt !== undefined &&
+      lastUpdatedAt > lastSavedAt && events.some((event) => event.type === "weekly-program-save" && event.time === lastSavedAt)) {
+    events.push({ type: "weekly-program-end", time: lastUpdatedAt });
+  }
+  const changes = events.sort((a, b) => a.time - b.time)
+    .map((event) => ({ ...event, day: bangkokDateString(new Date(event.time)) }));
+  let base: DashboardBaseTarget | null = null;
+  let program: WeeklyProgram | null = null;
+  let index = 0;
+  return dayKeys.map((day) => {
+    while (index < changes.length && changes[index].day <= day) {
+      const event = changes[index++];
+      if (event.type === "weekly-program-save") {
+        program = normalizeProgram({ program: event.program });
+        if (program) base = readDashboardBaseTarget({ target: program.baseline });
+      } else if (event.type === "weekly-program-end") {
+        program = null;
+      } else {
+        const saved = readDashboardBaseTarget({ target: event.target });
+        if (saved) {
+          base = saved;
+          if (program && event.type === "web-settings-save") {
+            program = { ...program, baseline: {
+              calories: saved.cal, proteinG: saved.p, carbsG: saved.c, fatG: saved.f, fiberG: saved.fib
+            } };
+          }
+        }
+      }
+    }
+    return dashboardTargetForDay(day, base, program);
+  });
+}
+
+function buildDashboardProgram(program: WeeklyProgram | null, today: string) {
+  if (!program) return null;
+  const start = new Date(`${program.startDate}T00:00:00Z`);
+  if (Number.isNaN(start.getTime()) || start.toISOString().slice(0, 10) !== program.startDate) return null;
+  const daysIn = daysBetweenDateStrings(program.startDate, today);
+  if (daysIn >= program.weeks * 7) return null;
+  const startsOn = (weekIndex: number) => {
+    const date = new Date(start);
+    date.setUTCDate(date.getUTCDate() + weekIndex * 7);
+    return date.toISOString().slice(0, 10);
+  };
+  return {
+    type: program.type,
+    adjustMacro: program.adjustMacro,
+    week: daysIn < 0 ? null : Math.floor(daysIn / 7) + 1,
+    endsOn: startsOn(program.weeks),
+    schedule: buildProgramScheduleRows(program.baseline, program)
+      .map((row, index) => ({ ...row, startsOn: startsOn(index) }))
+  };
+}
+
 function timestampDayKey(value: unknown): string | null {
   if (value instanceof Timestamp) {
-    return formatDayKey(value.toDate());
+    return bangkokDateString(value.toDate());
   }
   if (value instanceof Date) {
-    return formatDayKey(value);
+    return bangkokDateString(value);
   }
   return null;
 }

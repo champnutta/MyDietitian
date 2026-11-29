@@ -12,11 +12,11 @@
         --orange: #E5861C;
         --orange-dark: #C76A12;
         --ink: #1F2937;
-        --muted: #7A8088;
+        --muted: #626A73;
         --paper: #F4F6F5;
         --mist: #E7F7F0;
         --line: #EEF0EF;
-        --warn: #B9770F;
+        --warn: #915D0C;
       }
 
       * { box-sizing: border-box; }
@@ -87,7 +87,7 @@
 
       .tab.active {
         color: #ffffff;
-        background: var(--leaf);
+        background: var(--leaf-dark);
       }
 
       .panel {
@@ -140,7 +140,7 @@
         padding: 16px;
         color: #ffffff;
         font-size: 17px;
-        background: var(--leaf);
+        background: var(--leaf-dark);
         box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
       }
 
@@ -183,7 +183,7 @@
         border-radius: 50%;
         color: #ffffff;
         font-size: 42px;
-        background: var(--leaf);
+        background: var(--leaf-dark);
       }
 
       .program {
@@ -450,7 +450,11 @@
           state.displayName = profile.displayName || "";
           if (!state.lineUserId) throw new Error("LINE profile is unavailable");
           $("profileHint").textContent = `สวัสดีครับ ${state.displayName || "สมาชิก"} ระบบจะบันทึกด้วย LINE ID ที่ยืนยันแล้ว`;
-          loadBaseline();
+          await loadBaseline();
+          if (new URLSearchParams(location.search).get("section") === "program") {
+            $("programSection").scrollIntoView({ block: "start" });
+          }
+          return;
         } catch (error) {
           $("profileHint").textContent = "กรุณาเปิดหน้านี้จากปุ่มใน LINE เพื่อยืนยันตัวตน";
           console.warn(error);
