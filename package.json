@@ -17,6 +17,7 @@
     "seed:subscription-plans": "node tools/seed_subscription_plans.js",
     "rich-menu:publish": "node tools/publish_rich_menu.js",
     "icons:build": "node tools/build-icons.mjs",
+    "oa:cover": "node tools/build-oa-cover.mjs",
     "test:line-webhook": "node tools/signed_line_webhook_test.js",
     "line:uat-report": "node tools/line_staging_uat_report.js",
     "test:portion-adjustment": "npm --workspace @mydietitian/backend run build && node tools/portion_adjustment_contract_check.js",
