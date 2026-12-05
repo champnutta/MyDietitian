@@ -82,15 +82,15 @@
       .drill { background: #F1F8F4; border: 1px solid #DCEBE2; border-radius: 14px;
         padding: 14px; margin: 6px 0 4px; }
       .drill .d-date { font-size: 13px; font-weight: 700; color: var(--green-d); margin-bottom: 8px; }
-      .drill .d-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 6px; }
-      .drill .d-cell { text-align: center; } .drill .d-cell b { display: block; font-size: 17px; }
-      .drill .d-cell small { color: var(--muted); font-size: 11px; }
       .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 16px; }
       .stat { background: var(--bg); border-radius: 12px; padding: 12px; }
       .stat small { color: var(--muted); font-size: 12px; } .stat b { display: block; font-size: 20px; margin-top: 3px; }
       .stat .stat-note { display: block; color: #58616B; margin-top: 4px; }
       .remain.neutral { color: #58616B; }
       .drill .d-target { font-size: 13px; color: #364B40; margin: 8px 0; }
+      .drill .d-macros { margin: 10px 0 14px; }
+      .drill .track { height: 7px; margin: 4px 0 8px; }
+      .drill .d-over { color: var(--red); }
       .program-card { scroll-margin-top: 16px; }
       .program-card h2 { color: var(--ink); font-size: 17px; letter-spacing: 0; text-transform: none; }
       .program-status { font-size: 14px; font-weight: 700; color: var(--green-d); margin: 8px 0 4px; }
@@ -158,7 +158,8 @@
         <div class="hint" id="periodRange"></div>
         <label class="trend-metric" for="trendMetric">ข้อมูลในกราฟ
           <select id="trendMetric" class="devsel">
-            <option value="all">พลังงาน (kcal)</option>
+            <option value="composition">พลังงานแยกสารอาหาร (kcal)</option>
+            <option value="all">พลังงานรวม (kcal)</option>
             <option value="p">โปรตีน (g)</option>
             <option value="c">คาร์บ (g)</option>
             <option value="f">ไขมัน (g)</option>
@@ -166,6 +167,7 @@
           </select>
         </label>
         <div class="chartbox"><canvas id="calChart"></canvas></div>
+        <div class="hint" id="compositionNote">สีแสดงสัดส่วน kcal โดยประมาณจากกรัมของแต่ละสาร ยอดแท่งคือ kcal ที่บันทึก</div>
         <div class="hint">แตะที่แท่งเพื่อดูรายละเอียดของวันนั้น</div>
         <div class="drill" id="drill"></div>
         <h3>น้ำหนัก & องค์ประกอบร่างกาย</h3>
@@ -193,13 +195,17 @@
         { key: "fatG", tkey: "f", label: "ไขมัน", color: "var(--fat)" },
         { key: "fiberG", tkey: "fib", label: "ใยอาหาร", color: "var(--fiber)" }
       ];
-      let calChart, bodyChart, state = null, chartMode = "all", dayIndex = 0, period = 7, periodOffset = 0, deviceFilter = "all";
+      const ENERGY_MACROS = MACROS.slice(0, 3).map((macro) => ({
+        ...macro, kcalPerGram: macro.tkey === "f" ? 9 : 4
+      }));
+      const DEFAULT_CHART_MODE = "composition";
+      let calChart, bodyChart, state = null, chartMode = DEFAULT_CHART_MODE, dayIndex = 0, period = 7, periodOffset = 0, deviceFilter = "all";
 
       document.getElementById("deviceSel").addEventListener("change", (e) => {
         deviceFilter = e.target.value;
         if (state) renderBodyChart(state);
       });
-      document.getElementById("trendMetric").addEventListener("change", (e) => setMacroMode(e.target.value));
+      document.getElementById("trendMetric").addEventListener("change", (e) => setTrendMode(e.target.value));
 
       document.getElementById("dayPrev").addEventListener("click", () => selectDay(dayIndex - 1));
       document.getElementById("dayNext").addEventListener("click", () => selectDay(dayIndex + 1));
@@ -357,7 +363,11 @@
       }
 
       function setMacroMode(mode) {
-        chartMode = chartMode === mode ? "all" : mode;
+        setTrendMode(chartMode === mode ? DEFAULT_CHART_MODE : mode);
+      }
+
+      function setTrendMode(mode) {
+        chartMode = mode;
         document.getElementById("trendMetric").value = chartMode;
         document.querySelectorAll(".mrow[data-macro]").forEach((el) =>
           el.classList.toggle("active", el.dataset.macro === chartMode));
@@ -382,20 +392,77 @@
         }).join("");
       }
 
+      function nonnegativeNumber(value) {
+        return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+      }
+
+      function positiveGoal(value) {
+        return nonnegativeNumber(value) > 0 ? value : null;
+      }
+
+      function energyComposition(day) {
+        const kcal = day.hasMealLog ? nonnegativeNumber(day.calories) : null;
+        if (kcal === null) return { p: null, c: null, f: null, unknown: null };
+        const weights = ENERGY_MACROS.map(({ key, kcalPerGram }) => (nonnegativeNumber(day[key]) ?? 0) * kcalPerGram);
+        const sum = weights.reduce((a, b) => a + b, 0);
+        if (!Number.isFinite(sum) || sum <= 0 || ENERGY_MACROS.some(({ key }) => nonnegativeNumber(day[key]) === null)) {
+          return { p: null, c: null, f: null, unknown: kcal };
+        }
+
+        // Match the daily ring: use 4/4/9 for proportions, but retain logged kcal as the bar total.
+        return Object.fromEntries(ENERGY_MACROS.map(({ tkey }, i) => [tkey, kcal * (weights[i] / sum)]));
+      }
+
+      function macroGoalRows(day) {
+        return ENERGY_MACROS.map(({ label, key, tkey, color }) => {
+          const actual = day.hasMealLog ? nonnegativeNumber(day[key]) : null;
+          const goal = positiveGoal(day.target?.[tkey]);
+          const pct = actual !== null && goal !== null ? 100 * actual / goal : null;
+          const result = actual === null ? (goal === null ? "—" : `— / ${number(goal)} g`)
+            : goal === null ? `${number(actual)} g · ไม่มีเป้า`
+              : `${number(actual)} / ${number(goal)} g (${number(pct)}%)`;
+          return `<div class="mrow">
+            <div class="top"><span class="lbl">${label}</span><span class="val${pct > 100 ? " d-over" : ""}">${result}</span></div>
+            ${pct === null ? "" : bar(pct, color)}
+          </div>`;
+        }).join("");
+      }
+
+      function chartColor(macro) {
+        return getComputedStyle(document.documentElement).getPropertyValue(macro.color.slice(4, -1)).trim();
+      }
+
       function renderCalChart(data) {
         if (calChart) calChart.destroy();
+        const composition = chartMode === "composition";
+        document.getElementById("compositionNote").hidden = !composition;
         const macro = MACROS.find((item) => item.tkey === chartMode);
-        const color = macro ? getComputedStyle(document.documentElement).getPropertyValue(macro.color.slice(4, -1)).trim() : "#185FA5";
-        const datasets = [
-          {
-            label: macro ? macro.label : "พลังงานที่บันทึก", data: data.daily.map((day) => day.hasMealLog ? day[macro?.key || "calories"] : null),
-            backgroundColor: color, borderRadius: 5, order: 2
-          },
-          {
-            label: "เป้าของวัน", data: data.daily.map((day) => macro ? day.target?.[macro.tkey] ?? null : day.dynamicTargetCalories),
-            type: "line", stepped: "before", borderColor: "#146E33", borderDash: [5, 4], pointRadius: 2, borderWidth: 1.5, order: 1
-          }
-        ];
+        const parts = composition ? data.daily.map(energyComposition) : [];
+        const datasets = composition ? [
+          ...ENERGY_MACROS.map((item) => ({
+            label: item.label, data: parts.map((part) => part[item.tkey]),
+            backgroundColor: chartColor(item), stack: "intake", order: 2
+          })),
+          ...(parts.some((part) => part.unknown > 0) ? [{
+            label: "ไม่ทราบสัดส่วน", data: parts.map((part) => part.unknown ?? null),
+            backgroundColor: "#9CA3AF", stack: "intake", order: 2
+          }] : [])
+        ] : [{
+          label: macro ? macro.label : "พลังงานที่บันทึก", data: data.daily.map((day) => day.hasMealLog ? day[macro?.key || "calories"] : null),
+          backgroundColor: macro ? chartColor(macro) : "#185FA5", borderRadius: 5, order: 2
+        }];
+        datasets.push({
+          label: "เป้าของวัน", data: data.daily.map((day) => positiveGoal(macro ? day.target?.[macro.tkey] : day.dynamicTargetCalories)),
+          type: "line", yAxisID: composition ? "goal" : "y", stepped: "before", borderColor: "#146E33",
+          borderDash: [5, 4], spanGaps: false, pointRadius: data.daily.length <= 30 ? 2 : 0, borderWidth: 1.5, order: 1
+        });
+
+        // Use the same bounds on both axes so the non-stacked goal line never adds to the bars.
+        const maxKcal = composition ? Math.max(1, ...data.daily.flatMap((day) => [
+          positiveGoal(day.dynamicTargetCalories) ?? 0,
+          day.hasMealLog ? nonnegativeNumber(day.calories) ?? 0 : 0
+        ])) : 0;
+        const bounds = composition ? { min: 0, max: maxKcal * 1.08 } : {};
         calChart = new Chart(document.getElementById("calChart"), {
           type: "bar",
           data: { labels: data.labels, datasets },
@@ -404,12 +471,28 @@
             onClick: (_e, els) => { if (els.length) selectDay(els[0].index); },
             interaction: { mode: "index", intersect: false },
             plugins: {
-              legend: { labels: { boxWidth: 12, font: { size: 11 } } },
-              tooltip: { callbacks: { title: (items) => fmtDay(data.daily[items[0].dataIndex].isoDate) } }
+              legend: {
+                labels: { boxWidth: 12, font: { size: 11 } },
+                // Hiding a segment would make the apparent daily kcal total incorrect.
+                ...(composition ? { onClick: () => {} } : {})
+              },
+              tooltip: { callbacks: {
+                title: (items) => fmtDay(data.daily[items[0].dataIndex].isoDate),
+                ...(composition ? {
+                  afterTitle: (items) => {
+                    const day = data.daily[items[0].dataIndex];
+                    const kcal = day.hasMealLog ? nonnegativeNumber(day.calories) : null;
+                    return kcal === null ? "ไม่มีบันทึกพลังงาน" : `พลังงานรวม: ${number(kcal)} kcal`;
+                  },
+                  label: (item) => `${item.dataset.label}: ${number(item.parsed.y)} kcal`
+                } : {})
+              } }
             },
             scales: {
-              x: { ticks: { font: { size: 10 }, maxTicksLimit: 10, autoSkip: true } },
-              y: { beginAtZero: true, ticks: { font: { size: 10 } }, title: { display: true, text: macro ? "กรัม" : "kcal", font: { size: 10 } } }
+              x: { stacked: composition, ticks: { font: { size: 10 }, maxTicksLimit: 10, autoSkip: true } },
+              y: { ...bounds, stacked: composition, beginAtZero: true, ticks: { font: { size: 10 } },
+                title: { display: true, text: macro ? "กรัม" : "kcal" } },
+              ...(composition ? { goal: { ...bounds, axis: "y", type: "linear", stacked: false, display: false } } : {})
             }
           }
         });
@@ -419,18 +502,17 @@
         if (!state || idx == null || !state.daily[idx]) return;
         const d = state.daily[idx];
         const meals = mealsOn(d.isoDate);
-        const cells = [
-          ["kcal", Math.round(d.calories || 0)], ["P", Math.round(d.proteinG || 0)],
-          ["C", Math.round(d.carbsG || 0)], ["F", Math.round(d.fatG || 0)]
-        ].map(([l, v]) => `<div class="d-cell"><b>${d.hasMealLog ? number(v) : "—"}</b><small>${l}</small></div>`).join("");
+        const kcal = d.hasMealLog ? nonnegativeNumber(d.calories) : null;
+        const goalKcal = positiveGoal(d.dynamicTargetCalories);
         const burn = d.burnedCalories || 0;
-        const goal = d.target ? `เป้า ${number(d.dynamicTargetCalories)} kcal${burn ? ` · รวมออกกำลังกาย ${number(burn)} kcal` : ""}`
-          : "ไม่มีข้อมูลเป้าของวันนั้น";
+        const energy = kcal === null ? "ไม่มีบันทึกพลังงาน" : `พลังงาน ${number(kcal)} kcal`;
+        const goal = goalKcal === null ? "ไม่มีข้อมูลเป้าพลังงาน"
+          : `เป้า ${number(goalKcal)} kcal${burn ? ` · รวมออกกำลังกาย ${number(burn)} kcal` : ""}`;
         const program = d.target?.program;
         document.getElementById("drill").innerHTML =
           `<div class="d-date">${fmtDay(d.isoDate)}${program ? ` · ${programName(program.type)} สัปดาห์ ${program.week}/${program.weeks}` : ""}</div>
-           <div class="d-grid">${cells}</div>
-           <div class="d-target">${goal}</div>
+           <div class="d-target"><b>${energy}</b> · ${goal}</div>
+           <div class="d-macros">${macroGoalRows(d)}</div>
            ${meals.length ? meals.slice(0, 12).map((m) => {
              const n = m.nutrients || {};
              return `<div class="meal"><div class="nm">${esc(m.mealNameTh || m.mealNameEn || "อาหาร")}</div>
